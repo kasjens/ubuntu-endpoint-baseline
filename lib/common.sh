@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# shellcheck disable=SC2034  # constants here are used by the scripts that source this file
 # Shared helpers for ubuntu-endpoint-baseline scripts.
 
 BASELINE_ID="ubuntu-endpoint-baseline"
