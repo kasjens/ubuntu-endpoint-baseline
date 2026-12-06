@@ -84,6 +84,35 @@ else
     note "clamonacc runs without --fdpass; private files in home folders may not be scanned"
   fi
 
+  if grep -q '^OnAccessPrevention yes' "$CLAMD_CONF" 2>/dev/null; then
+    pass "Blocking mode on (OnAccessPrevention yes)"
+  else
+    note "Notify-only mode (OnAccessPrevention no); compliance checkers may not count this as real-time protection"
+  fi
+
+  if [[ -f "$CLAMD_APPARMOR" ]]; then
+    if grep -qE '^/usr/sbin/clamd[[:space:]].*attach_disconnected' "$CLAMD_APPARMOR"; then
+      pass "AppArmor lets clamd scan files passed by clamonacc (attach_disconnected)"
+    else
+      fail "AppArmor blocks clamd from scanning files passed by clamonacc (re-run install.sh)"
+    fi
+    since="$(systemctl show -p ActiveEnterTimestamp --value clamav-daemon 2>/dev/null)"
+    if [[ -n "$since" ]]; then
+      # Libraries forced in via /etc/ld.so.preload (e.g. Citrix App Protection)
+      # are refused at clamd start-up; that is expected and harmless.
+      preload_re="$(grep -v '^[[:space:]]*#' /etc/ld.so.preload 2>/dev/null | sed -E 's/[.[\*^$]/\\&/g' | paste -sd'|')"
+      denied="$(journalctl -k --since "$since" 2>/dev/null \
+        | grep 'apparmor="DENIED".*profile="/usr/sbin/clamd"' \
+        | { if [[ -n "$preload_re" ]]; then grep -Ev "name=\"(${preload_re})"; else cat; fi; } \
+        | grep -c .)"
+      if [[ "${denied:-0}" -gt 0 ]]; then
+        note "${denied} AppArmor denial(s) for clamd since it started (journalctl -k | grep clamd)"
+      else
+        pass "No AppArmor denials for clamd since it started"
+      fi
+    fi
+  fi
+
   if [[ $EUID -eq 0 && -r /var/log/clamav/clamonacc.log ]]; then
     if grep -q 'watching' /var/log/clamav/clamonacc.log; then
       pass "clamonacc log: $(grep 'watching' /var/log/clamav/clamonacc.log | tail -1)"

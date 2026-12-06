@@ -9,9 +9,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DO_FIREWALL=1
 DO_CLAMAV=1
-PREVENTION=no
+PREVENTION=yes
 QUARANTINE_DIR="/root/quarantine"
 ONACCESS_PATHS=()
+EXTRA_EXCLUDES=()
+# Busy folders inside each home directory that are skipped by real-time
+# scanning. With blocking on, scanning these would slow the desktop down.
+HOME_EXCLUDES=(.cache .local/share/Trash .mozilla snap
+               .config/google-chrome .config/chromium .config/Code)
 
 usage() {
   cat <<EOF
@@ -24,8 +29,10 @@ Sets up a basic Ubuntu endpoint baseline:
 
 Options:
   --path DIR          Directory to scan on access (repeatable, default: /home)
-  --block             Block access to files while/if they are found infected
-                      (OnAccessPrevention yes). Stricter, can slow the desktop.
+  --exclude DIR       Extra directory to skip on access (repeatable)
+  --notify-only       Scan and quarantine, but don't hold file access until
+                      the scan finishes (OnAccessPrevention no). Lighter, but
+                      compliance checkers may not count it as real-time protection.
   --quarantine DIR    Where infected files are moved (default: /root/quarantine)
   --no-firewall       Skip the firewall step
   --no-clamav         Skip the ClamAV step
@@ -37,7 +44,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --path)        [[ $# -ge 2 ]] || die "--path needs a directory"; ONACCESS_PATHS+=("$2"); shift 2 ;;
-    --block)       PREVENTION=yes; shift ;;
+    --exclude)     [[ $# -ge 2 ]] || die "--exclude needs a directory"; EXTRA_EXCLUDES+=("$2"); shift 2 ;;
+    --notify-only) PREVENTION=no; shift ;;
     --quarantine)  [[ $# -ge 2 ]] || die "--quarantine needs a directory"; QUARANTINE_DIR="$2"; shift 2 ;;
     --no-firewall) DO_FIREWALL=0; shift ;;
     --no-clamav)   DO_CLAMAV=0; shift ;;
@@ -54,6 +62,9 @@ require_ubuntu
 for p in "${ONACCESS_PATHS[@]}"; do
   [[ "$p" == /* ]] || die "--path must be absolute: $p"
   [[ -d "$p" ]]    || die "--path does not exist: $p"
+done
+for p in "${EXTRA_EXCLUDES[@]}"; do
+  [[ "$p" == /* ]] || die "--exclude must be absolute: $p"
 done
 
 APT_UPDATED=0
@@ -126,15 +137,49 @@ EOF
   fi
 }
 
+fix_apparmor() {
+  # clamonacc --fdpass hands clamd open file descriptors. Ubuntu's clamd
+  # AppArmor profile rejects those as "disconnected path" unless the profile
+  # has the attach_disconnected flag, so most real-time scans silently fail.
+  [[ -f "$CLAMD_APPARMOR" ]] || return 0
+  if grep -qE '^/usr/sbin/clamd[[:space:]].*attach_disconnected' "$CLAMD_APPARMOR"; then
+    info "AppArmor: clamd profile already allows passed file handles"
+    return 0
+  fi
+  if ! grep -qE '^/usr/sbin/clamd[[:space:]]*\{' "$CLAMD_APPARMOR"; then
+    warn "AppArmor: unexpected clamd profile header, not changed. Add flags=(attach_disconnected) by hand."
+    return 0
+  fi
+  info "AppArmor: allowing clamd to scan passed file handles (attach_disconnected)"
+  run install -d -m 0755 /var/backups
+  run cp -a "$CLAMD_APPARMOR" "/var/backups/usr.sbin.clamd.$(date +%Y%m%d%H%M%S)"
+  run sed -i -E 's#^(/usr/sbin/clamd)[[:space:]]*\{#\1 flags=(attach_disconnected) {#' "$CLAMD_APPARMOR"
+  if [[ -d /sys/kernel/security/apparmor ]]; then
+    run apparmor_parser -r "$CLAMD_APPARMOR"
+  fi
+}
+
 configure_onaccess() {
-  local block p
+  local block p home rel
   block="${BLOCK_BEGIN}"$'\n'"# Real-time (on-access) scanning. Re-run install.sh to change."
   for p in "${ONACCESS_PATHS[@]}"; do
     block+=$'\n'"OnAccessIncludePath ${p}"
   done
+  # Literal per-user paths work on every ClamAV version. New users: re-run.
+  for home in /home/*/; do
+    home="${home%/}"
+    [[ -d "$home" ]] || continue
+    for rel in "${HOME_EXCLUDES[@]}"; do
+      [[ -d "${home}/${rel}" ]] && block+=$'\n'"OnAccessExcludePath ${home}/${rel}"
+    done
+  done
+  for p in "${EXTRA_EXCLUDES[@]}"; do
+    block+=$'\n'"OnAccessExcludePath ${p}"
+  done
   block+=$'\n'"OnAccessExcludeUname clamav"
   block+=$'\n'"OnAccessExcludeRootUID yes"
   block+=$'\n'"OnAccessPrevention ${PREVENTION}"
+  block+=$'\n'"OnAccessExtraScanning yes"
   block+=$'\n'"${BLOCK_END}"
 
   if [[ "$DRY_RUN" == 1 ]]; then
@@ -167,6 +212,7 @@ setup_clamav() {
   wait_for_signatures
 
   ensure_inotify_headroom
+  fix_apparmor
   configure_onaccess
 
   run systemctl daemon-reload

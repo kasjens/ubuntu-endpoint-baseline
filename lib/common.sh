@@ -7,6 +7,7 @@ CLAMD_CONF="/etc/clamav/clamd.conf"
 CLAMONACC_DROPIN_DIR="/etc/systemd/system/clamav-clamonacc.service.d"
 CLAMONACC_DROPIN="${CLAMONACC_DROPIN_DIR}/${BASELINE_ID}.conf"
 SYSCTL_FILE="/etc/sysctl.d/60-${BASELINE_ID}.conf"
+CLAMD_APPARMOR="/etc/apparmor.d/usr.sbin.clamd"
 BLOCK_BEGIN="# BEGIN ${BASELINE_ID}"
 BLOCK_END="# END ${BASELINE_ID}"
 
@@ -63,6 +64,6 @@ require_ubuntu() {
 # Prints the cleaned config on stdout.
 clamd_conf_without_onaccess() {
   sed -e "/^${BLOCK_BEGIN}\$/,/^${BLOCK_END}\$/d" \
-      -e '/^OnAccess\(IncludePath\|ExcludeUname\|ExcludeRootUID\|Prevention\)[[:space:]]/d' \
+      -e '/^OnAccess\(IncludePath\|ExcludePath\|ExcludeUname\|ExcludeRootUID\|Prevention\|ExtraScanning\)[[:space:]]/d' \
       "$CLAMD_CONF"
 }
